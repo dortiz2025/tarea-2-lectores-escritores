@@ -6,8 +6,10 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <cstdlib>
 #include <ctime>
 #include <exception>
+#include <fstream>
 #include <iomanip>
 #include <iostream>
 #include <limits>
@@ -16,7 +18,6 @@
 #include <thread>
 #include <vector>
 
-// Definición de la variable thread_local declarada en control_rw.hpp (R6)
 thread_local int id_hebra = -1;
 
 namespace {
@@ -52,6 +53,36 @@ double tiempo_cpu_segundos() {
     }
     return static_cast<double>(ts.tv_sec) +
            static_cast<double>(ts.tv_nsec) * 1e-9;
+}
+
+const char* tipo_str(Tipo t) {
+    return (t == Tipo::Lectora) ? "Lectora" : "Escritora";
+}
+
+const char* accion_str(Accion a) {
+    switch (a) {
+    case Accion::Pide:
+        return "Pide";
+    case Accion::Entra:
+        return "Entra";
+    case Accion::Sale:
+        return "Sale";
+    }
+    return "Desconocida";
+}
+
+void guardar_traza(const std::string& ruta, const std::vector<AnotacionTraza>& traza) {
+    std::ofstream out(ruta);
+    if (!out) {
+        std::cerr << "Advertencia: no se pudo abrir '" << ruta << "' para escribir la traza.\n";
+        return;
+    }
+    for (std::size_t i = 0; i < traza.size(); ++i) {
+        out << i << " " << traza[i].hebra << " "
+            << tipo_str(traza[i].tipo) << " "
+            << accion_str(traza[i].accion) << " "
+            << traza[i].turno << "\n";
+    }
 }
 
 void imprimir_uso(const char* prog) {
@@ -119,7 +150,6 @@ int main(int argc, char* argv[]) {
         return 1;
     }
 
-    // Verificar que 2*E*K y (L+E)*K no desborden long (R1)
     constexpr long MAX_LONG = std::numeric_limits<long>::max();
     if (K > MAX_LONG / (2 * E) || K > MAX_LONG / (L + E)) {
         std::cerr << "Error: 2*E*K o (L+E)*K desborda el tipo long.\n";
@@ -128,7 +158,6 @@ int main(int argc, char* argv[]) {
 
     const int total_hebras = static_cast<int>(L + E);
 
-    // Instanciar la implementación seleccionada
     MonitorRW* monitor_ptr = nullptr;
     std::unique_ptr<ControlRW> control;
     if (modo == "cond") {
@@ -139,7 +168,6 @@ int main(int argc, char* argv[]) {
         control = std::make_unique<ControlAtomicoRW>(total_hebras);
     }
 
-    // Estado compartido y contadores de diagnóstico atómicos separados (R2)
     Registro registro{};
     std::atomic<int> diag_lectoras_activas{0};
     std::atomic<int> diag_escritoras_activas{0};
@@ -153,12 +181,10 @@ int main(int argc, char* argv[]) {
     std::vector<std::thread> hebras;
     hebras.reserve(static_cast<std::size_t>(total_hebras));
 
-    // Inicio de medición: desde antes de iniciar las hebras hasta todos los join() (E2)
     const auto pared_inicio = std::chrono::steady_clock::now();
     const double cpu_inicio = tiempo_cpu_segundos();
 
     try {
-        // Hebras lectoras: ids [0 .. L - 1]
         for (long i = 0; i < L; ++i) {
             hebras.emplace_back([&, i]() {
                 id_hebra = static_cast<int>(i);
@@ -176,7 +202,6 @@ int main(int argc, char* argv[]) {
                         est.max_us = espera_us;
                     }
 
-                    // Diagnóstico al entrar (R2)
                     const int activas =
                         diag_lectoras_activas.fetch_add(1, std::memory_order_acq_rel) + 1;
                     int prev_max = diag_max_lectoras.load(std::memory_order_relaxed);
@@ -188,7 +213,6 @@ int main(int argc, char* argv[]) {
                         diag_colisiones_escritora.fetch_add(1, std::memory_order_relaxed);
                     }
 
-                    // Acceso al registro compartido
                     const long v = registro.version;
                     const long dv = registro.doble_version;
                     if (dv != 2 * v) {
@@ -199,7 +223,6 @@ int main(int argc, char* argv[]) {
                         std::this_thread::sleep_for(std::chrono::microseconds(dur_lec_us));
                     }
 
-                    // Diagnóstico antes de salir
                     if (diag_escritoras_activas.load(std::memory_order_acquire) > 0) {
                         diag_colisiones_escritora.fetch_add(1, std::memory_order_relaxed);
                     }
@@ -210,7 +233,6 @@ int main(int argc, char* argv[]) {
             });
         }
 
-        // Hebras escritoras: ids [L .. L + E - 1]
         for (long j = 0; j < E; ++j) {
             hebras.emplace_back([&, j]() {
                 id_hebra = static_cast<int>(L + j);
@@ -228,7 +250,6 @@ int main(int argc, char* argv[]) {
                         est.max_us = espera_us;
                     }
 
-                    // Diagnóstico al entrar (R2)
                     const int esc_activas =
                         diag_escritoras_activas.fetch_add(1, std::memory_order_acq_rel) + 1;
                     if (esc_activas > 1 ||
@@ -236,7 +257,6 @@ int main(int argc, char* argv[]) {
                         diag_colisiones_escritora.fetch_add(1, std::memory_order_relaxed);
                     }
 
-                    // Modificación exclusiva del registro compartido
                     registro.version++;
                     registro.doble_version = 2 * registro.version;
 
@@ -244,7 +264,6 @@ int main(int argc, char* argv[]) {
                         std::this_thread::sleep_for(std::chrono::microseconds(dur_esc_us));
                     }
 
-                    // Diagnóstico antes de salir
                     if (diag_escritoras_activas.load(std::memory_order_acquire) > 1 ||
                         diag_lectoras_activas.load(std::memory_order_acquire) > 0) {
                         diag_colisiones_escritora.fetch_add(1, std::memory_order_relaxed);
@@ -278,7 +297,6 @@ int main(int argc, char* argv[]) {
         std::chrono::duration<double, std::milli>(pared_fin - pared_inicio).count();
     const double tiempo_cpu_ms = (cpu_fin - cpu_inicio) * 1000.0;
 
-    // Agregar métricas de espera
     double suma_espera_lec = 0.0, max_espera_lec = 0.0;
     for (const auto& e : esperas_lectoras) {
         suma_espera_lec += e.suma_us;
@@ -297,7 +315,6 @@ int main(int argc, char* argv[]) {
     }
     const double prom_espera_esc = suma_espera_esc / static_cast<double>(E * K);
 
-    // Comprobación de invariantes (R2)
     const long version_esperada = E * K;
     const long doble_esperada = 2 * E * K;
     const long inconsistencias = diag_inconsistencias.load();
@@ -308,7 +325,6 @@ int main(int argc, char* argv[]) {
                           (inconsistencias == 0) &&
                           (colisiones == 0);
 
-    // Resumen final (Sección 5)
     std::cout << std::fixed << std::setprecision(3);
     std::cout << "modo=" << modo
               << " politica=" << politica_str
@@ -329,14 +345,19 @@ int main(int argc, char* argv[]) {
               << " max=" << max_espera_esc << "\n";
     std::cout << "correcto=" << (correcto ? "SI" : "NO") << "\n";
 
+    bool politica_ok = true;
     if (modo == "cond" && !notraza && monitor_ptr != nullptr) {
         const auto traza = monitor_ptr->obtener_traza();
         const auto res = verificar_traza(traza, politica);
+        politica_ok = res.politica_ok;
         std::cout << "politica_ok=" << (res.politica_ok ? "SI" : "NO")
                   << " evidencia=" << res.evidencia << "\n";
         if (!res.politica_ok) {
             std::cout << "violacion_traza: indice=" << res.indice_violacion
                       << " regla=" << res.regla_incumplida << "\n";
+        }
+        if (const char* ruta = std::getenv("DUMP_TRAZA"); ruta != nullptr && ruta[0] != '\0') {
+            guardar_traza(ruta, traza);
         }
     }
 
@@ -346,5 +367,5 @@ int main(int argc, char* argv[]) {
                   << " cas_fallido=" << metricas->cas_fallido << "\n";
     }
 
-    return correcto ? 0 : 1;
+    return (correcto && politica_ok) ? 0 : 1;
 }
